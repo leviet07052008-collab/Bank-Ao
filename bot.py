@@ -5,6 +5,7 @@ import hmac
 import hashlib
 import json
 import re
+import requests
 from datetime import datetime
 from threading import Thread
 from flask import Flask, request
@@ -16,13 +17,16 @@ from telebot import types
 # ============================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "123456789"))
-APIPAY_WEBHOOK_SECRET = os.getenv("APIPAY_WEBHOOK_SECRET", "your_webhook_secret")
+APIPAY_API_KEY = os.getenv("APIPAY_API_KEY", "")
+APIPAY_WEBHOOK_SECRET = os.getenv("APIPAY_WEBHOOK_SECRET", "")
+APIPAY_BANK_PUBLIC_ID = os.getenv("APIPAY_BANK_PUBLIC_ID", "")
+APIPAY_BASE_URL = "https://api.apipay.vn/v1"
 PORT = int(os.getenv("PORT", 10000))
 DB_FILE = "virtual_bank.db"
 
-# Thông tin tài khoản thật của Admin (dùng để hiển thị hướng dẫn nạp)
+# Thông tin tài khoản thật (dùng cho rút tiền thủ công)
 REAL_BANK_INFO = {
-    "MSB": {"account_no": "3107052008", "account_name": "LE QUOC VIET"},
+    "MSB": {"account_no": "0364854825", "account_name": "NGUYEN VAN A"},
     "BIDV": {"account_no": "1234567890", "account_name": "NGUYEN VAN A"}
 }
 
@@ -43,7 +47,8 @@ c.execute('''CREATE TABLE IF NOT EXISTS accounts (
     account_no TEXT UNIQUE,
     balance INTEGER DEFAULT 0,
     real_bank TEXT,
-    real_account TEXT
+    real_account TEXT,
+    va_number TEXT
 )''')
 
 c.execute('''CREATE TABLE IF NOT EXISTS history (
@@ -66,11 +71,14 @@ c.execute('''CREATE TABLE IF NOT EXISTS withdrawals (
 )''')
 conn.commit()
 
-BANK_PREFIX = {
-    'BIDV': '970418',
-    'MSB': '970426'
-}
+# Bổ sung cột va_number nếu bảng cũ chưa có
+try:
+    c.execute("ALTER TABLE accounts ADD COLUMN va_number TEXT")
+    conn.commit()
+except Exception:
+    pass
 
+BANK_PREFIX = {'BIDV': '970418', 'MSB': '970426'}
 SUPPORTED_BANKS = ('BIDV', 'MSB')
 
 def now(): return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -100,6 +108,10 @@ def get_account(account_no):
     c.execute("SELECT * FROM accounts WHERE account_no=?", (account_no,))
     return c.fetchone()
 
+def get_account_by_va(va_number):
+    c.execute("SELECT * FROM accounts WHERE va_number=?", (va_number,))
+    return c.fetchone()
+
 def get_accounts_by_uid(uid):
     c.execute("SELECT * FROM accounts WHERE uid=?", (uid,))
     return c.fetchall()
@@ -115,54 +127,94 @@ def add_history(account_no, type_, amount, note):
     conn.commit()
 
 # ============================================================
-# WEBHOOK APIPAY (TỰ ĐỘNG CỘNG TIỀN ẢO)
+# TẠO VA TĨNH QUA APIPAY
 # ============================================================
-def is_valid_signature(raw_body: bytes, signature: str, secret: str) -> bool:
+def create_static_va(order_code, holder_name):
+    """Gọi ApiPay để tạo VA tĩnh cho user.
+    Endpoint và payload cần đối chiếu với docs.apipay.vn.
+    """
+    url = f"{APIPAY_BASE_URL}/client/va/create"
+    headers = {
+        "Authorization": f"Bearer {APIPAY_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "bankPublicId": APIPAY_BANK_PUBLIC_ID,
+        "orderCode": order_code,
+        "holderName": holder_name,
+        "type": "STATIC"
+    }
+    try:
+        r = requests.post(url, json=payload, headers=headers, timeout=15)
+        if r.status_code in (200, 201):
+            data = r.json()
+            return data.get("vaNumber") or data.get("data", {}).get("vaNumber")
+        else:
+            print("ApiPay VA error:", r.status_code, r.text)
+    except Exception as e:
+        print("Lỗi tạo VA:", e)
+    return None
+
+# ============================================================
+# WEBHOOK APIPAY
+# ============================================================
+def verify_signature(raw_body: bytes, signature: str, secret: str) -> bool:
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature or "")
+    sig = signature.replace("sha256=", "") if signature else ""
+    return hmac.compare_digest(expected, sig)
 
 @app.route('/webhook/apipay', methods=['POST'])
 def apipay_webhook():
     raw_body = request.get_data()
     signature = request.headers.get('ApiPay-Signature', '')
-    
-    if not is_valid_signature(raw_body, signature, APIPAY_WEBHOOK_SECRET):
+    if not verify_signature(raw_body, signature, APIPAY_WEBHOOK_SECRET):
         return {"error": "Invalid signature"}, 401
-    
+
     try:
         payload = json.loads(raw_body.decode('utf-8'))
     except Exception:
         return {"error": "Invalid JSON"}, 400
-    
-    # Bỏ qua sự kiện sandbox (test)
+
     if payload.get("sandbox"):
         return {"received": True}, 200
-    
+
     event = payload.get("event", "")
     data = payload.get("data", {})
-    
+
     if event == "transaction.in":
         amount = int(data.get("amount", 0))
+        va_number = data.get("vaNumber")
+
+        # Ưu tiên VA tĩnh: không cần nội dung
+        if va_number:
+            acc = get_account_by_va(va_number)
+            if acc:
+                c.execute("UPDATE accounts SET balance=balance+? WHERE va_number=?", (amount, va_number))
+                add_history(acc[4], 'nap_auto', amount, f'Nạp tự động qua VA tĩnh {va_number}')
+                conn.commit()
+                bot.send_message(acc[1],
+                    f"✅ ĐÃ NHẬN TIỀN TỰ ĐỘNG\n"
+                    f"💳 VA: {va_number}\n"
+                    f"💰 +{amount:,} VND\n"
+                    f"💰 Số dư mới: {get_balance(acc[4]):,} VND"
+                )
+                return {"received": True}, 200
+
+        # Dự phòng: đọc nội dung NAP <STK_ảo>
         content = data.get("content", "")
-        
-        # Tìm STK ảo trong nội dung chuyển khoản
-        # Format: "NAP 970418123456" hoặc "NAP970418123456"
         match = re.search(r'NAP\s*(\d{10,16})', content.upper())
         if match:
             acc_ao = match.group(1)
             acc = get_account(acc_ao)
             if acc:
                 c.execute("UPDATE accounts SET balance=balance+? WHERE account_no=?", (amount, acc_ao))
-                add_history(acc_ao, 'nap_auto', amount, f'Nạp tự động qua ApiPay')
+                add_history(acc_ao, 'nap_auto', amount, 'Nạp tự động qua nội dung NAP')
                 conn.commit()
                 bot.send_message(acc[1],
-                    f"✅ ĐÃ NHẬN TIỀN TỰ ĐỘNG\n"
-                    f"💳 STK ảo: {acc_ao}\n"
-                    f"💰 +{amount:,} VND\n"
-                    f"💰 Số dư mới: {get_balance(acc_ao):,} VND"
+                    f"✅ ĐÃ NHẬN TIỀN TỰ ĐỘNG\n💳 STK ảo: {acc_ao}\n💰 +{amount:,} VND"
                 )
                 return {"received": True}, 200
-    
+
     return {"received": True}, 200
 
 # ============================================================
@@ -186,15 +238,16 @@ def cmd_start(message):
     if accs:
         text = f"🏦 VIRTUAL BANK BOT\n👤 Bạn có {len(accs)} tài khoản ảo:\n\n"
         for a in accs:
-            text += f"💳 {a[4]} ({a[3]}) | 💰 {a[5]:,} VND\n"
+            va = a[8] if len(a) > 8 and a[8] else "Chưa có VA"
+            text += f"💳 {a[4]} ({a[3]}) | 💰 {a[5]:,} VND\n🏦 VA: {va}\n"
         text += (
             "\n📌 /taotaikhoan <BIDV|MSB> <độ dài> <Họ tên>\n"
+            "   (Tạo tài khoản ảo + VA tĩnh nhận tiền tự động)\n"
+            "📌 /sodu <STK_ảo>\n"
             "📌 /lienket <STK ảo> <STK thật> <BIDV|MSB>\n"
-            "📌 /sodu <STK ảo>\n"
-            "📌 /naptien <STK ảo> <số tiền>\n"
-            "📌 /ruttien <STK ảo> <số tiền>\n"
+            "📌 /ruttien <STK_ảo> <số tiền>\n"
             "📌 /chuyentien <STK ảo nguồn> <STK ảo nhận> <số tiền>\n"
-            "📌 /lsgd <STK ảo>\n"
+            "📌 /lsgd <STK_ảo>\n"
             "📌 /danhsach"
         )
         bot.reply_to(message, text)
@@ -203,7 +256,8 @@ def cmd_start(message):
             "🏦 CHÀO MỪNG ĐẾN VIRTUAL BANK\n\n"
             "Bạn chưa có tài khoản ảo.\n"
             "Gõ /taotaikhoan <BIDV|MSB> <độ dài> <Họ tên>\n"
-            "Ví dụ: /taotaikhoan BIDV 12 Nguyen Van A"
+            "Ví dụ: /taotaikhoan BIDV 12 Nguyen Van A\n"
+            "→ Bot sẽ tự tạo tài khoản ảo và VA tĩnh nhận tiền tự động."
         )
 
 @bot.message_handler(commands=['taotaikhoan'])
@@ -228,21 +282,44 @@ def cmd_create(message):
     if bank == 'MSB' and length not in (13, 16):
         bot.reply_to(message, "MSB chỉ hỗ trợ độ dài 13 hoặc 16 số.")
         return
+
     acc = unique_account(bank, length)
     if not acc:
         bot.reply_to(message, "Không thể sinh số tài khoản hợp lệ.")
         return
+
+    # 1. Lưu tài khoản ảo vào DB
     c.execute("INSERT INTO accounts(uid,owner,bank,account_no,balance) VALUES(?,?,?,?,0)",
               (uid, owner, bank, acc))
     conn.commit()
-    bot.reply_to(message,
-        f"🎉 TẠO TÀI KHOẢN ẢO THÀNH CÔNG!\n\n"
-        f"👤 Chủ TK: {owner}\n"
-        f"🏛 Ngân hàng: {bank}\n"
-        f"💳 Số TK ảo: {acc}\n"
-        f"💰 Số dư: 0 VND\n\n"
-        f"👉 Dùng /naptien {acc} <số tiền> để nạp tiền tự động."
-    )
+
+    # 2. Tạo VA tĩnh qua ApiPay ngay lập tức
+    va = create_static_va(order_code=acc, holder_name=owner)
+    if va:
+        c.execute("UPDATE accounts SET va_number=? WHERE account_no=?", (va, acc))
+        conn.commit()
+        bot.reply_to(message,
+            f"🎉 TẠO TÀI KHOẢN ẢO + VA TĨNH THÀNH CÔNG!\n\n"
+            f"👤 Chủ TK: {owner}\n"
+            f"🏛 Ngân hàng: {bank}\n"
+            f"💳 Số TK ảo (nội bộ): {acc}\n"
+            f"🏦 Số VA nhận tiền: {va}\n"
+            f"💰 Số dư: 0 VND\n\n"
+            f"👉 Chuyển tiền vào SỐ VA ({va}), KHÔNG cần ghi nội dung.\n"
+            f"👉 Bot sẽ tự động cộng số dư ảo trong vài giây.\n"
+            f"👉 App ngân hàng sẽ tra được tên chủ tài khoản: {owner}"
+        )
+    else:
+        # Nếu ApiPay lỗi, vẫn giữ tài khoản ảo để dùng nội bộ
+        bot.reply_to(message,
+            f"⚠️ ĐÃ TẠO TÀI KHOẢN ẢO NHƯNG CHƯA TẠO ĐƯỢC VA\n\n"
+            f"👤 Chủ TK: {owner}\n"
+            f"🏛 Ngân hàng: {bank}\n"
+            f"💳 Số TK ảo: {acc}\n"
+            f"💰 Số dư: 0 VND\n\n"
+            f"Vui lòng thử lại sau hoặc liên hệ Admin.\n"
+            f"Tài khoản ảo vẫn dùng được cho chuyển khoản nội bộ (/chuyentien)."
+        )
 
 @bot.message_handler(commands=['danhsach'])
 def cmd_list(message):
@@ -254,10 +331,12 @@ def cmd_list(message):
     text = "📋 DANH SÁCH TÀI KHOẢN ẢO\n\n"
     for a in accs:
         real = f"{a[6]} ({a[7]})" if a[6] and a[7] else "Chưa liên kết"
+        va = a[8] if len(a) > 8 and a[8] else "Chưa có VA"
         text += (
-            f"💳 {a[4]} | {a[3]}\n"
+            f"💳 STK ảo: {a[4]} | {a[3]}\n"
             f"👤 {a[2]}\n"
             f"💰 {a[5]:,} VND\n"
+            f"🏦 VA tĩnh: {va}\n"
             f"🏦 TK thật: {real}\n\n"
         )
     bot.reply_to(message, text)
@@ -269,28 +348,18 @@ def cmd_link(message):
     if len(parts) < 4:
         bot.reply_to(message, "Cú pháp: /lienket <STK ảo> <STK thật> <BIDV|MSB>")
         return
-    acc_ao = parts[1]
-    real_acc = parts[2]
-    real_bank = parts[3].upper()
+    acc_ao, real_acc, real_bank = parts[1], parts[2], parts[3].upper()
     if real_bank not in SUPPORTED_BANKS:
         bot.reply_to(message, "Chỉ hỗ trợ BIDV hoặc MSB.")
         return
     acc = get_account(acc_ao)
-    if not acc:
-        bot.reply_to(message, "❌ STK ảo không tồn tại.")
-        return
-    if acc[1] != uid:
-        bot.reply_to(message, "❌ Bạn không sở hữu STK ảo này.")
+    if not acc or acc[1] != uid:
+        bot.reply_to(message, "❌ STK ảo không hợp lệ.")
         return
     c.execute("UPDATE accounts SET real_bank=?, real_account=? WHERE account_no=?",
               (real_bank, real_acc, acc_ao))
     conn.commit()
-    bot.reply_to(message,
-        f"✅ ĐÃ LIÊN KẾT TÀI KHOẢN THẬT\n"
-        f"💳 STK ảo: {acc_ao}\n"
-        f"🏛 Ngân hàng thật: {real_bank}\n"
-        f"💳 STK thật: {real_acc}"
-    )
+    bot.reply_to(message, f"✅ ĐÃ LIÊN KẾT\n💳 STK ảo: {acc_ao}\n🏛 {real_bank}: {real_acc}")
 
 @bot.message_handler(commands=['sodu'])
 def cmd_balance(message):
@@ -301,48 +370,15 @@ def cmd_balance(message):
         return
     acc_ao = parts[1]
     acc = get_account(acc_ao)
-    if not acc:
-        bot.reply_to(message, "❌ STK ảo không tồn tại.")
+    if not acc or acc[1] != uid:
+        bot.reply_to(message, "❌ STK ảo không hợp lệ.")
         return
-    if acc[1] != uid:
-        bot.reply_to(message, "❌ Bạn không sở hữu STK này.")
-        return
-    real = f"{acc[6]} ({acc[7]})" if acc[6] and acc[7] else "Chưa liên kết"
+    va = acc[8] if len(acc) > 8 and acc[8] else "Chưa có VA"
     bot.reply_to(message,
         f"💳 STK ảo: {acc[4]} ({acc[3]})\n"
         f"👤 Chủ TK: {acc[2]}\n"
         f"💰 Số dư ảo: {acc[5]:,} VND\n"
-        f"🏦 TK thật: {real}"
-    )
-
-@bot.message_handler(commands=['naptien'])
-def cmd_deposit(message):
-    uid = message.from_user.id
-    parts = message.text.split()
-    if len(parts) < 3:
-        bot.reply_to(message, "Cú pháp: /naptien <STK ảo> <số tiền>")
-        return
-    acc_ao = parts[1]
-    try:
-        amount = int(parts[2])
-        if amount <= 0: raise ValueError
-    except ValueError:
-        bot.reply_to(message, "Số tiền không hợp lệ.")
-        return
-    acc = get_account(acc_ao)
-    if not acc or acc[1] != uid:
-        bot.reply_to(message, "❌ STK ảo không hợp lệ hoặc không thuộc về bạn.")
-        return
-    info = REAL_BANK_INFO[acc[3]]
-    bot.reply_to(message,
-        f"💸 HƯỚNG DẪN NẠP TIỀN TỰ ĐỘNG\n\n"
-        f"1. Chuyển {amount:,} VND vào:\n"
-        f"🏛 Ngân hàng: {acc[3]}\n"
-        f"💳 STK thật: {info['account_no']}\n"
-        f"👤 Chủ TK: {info['account_name']}\n"
-        f"📝 Nội dung: NAP {acc_ao}\n\n"
-        f"2. Hệ thống sẽ TỰ ĐỘNG cộng tiền ảo trong vài giây.\n"
-        f"⚠️ Nội dung chuyển khoản PHẢI chứa chính xác: NAP {acc_ao}"
+        f"🏦 VA tĩnh: {va}"
     )
 
 @bot.message_handler(commands=['ruttien'])
@@ -379,12 +415,8 @@ def cmd_withdraw(message):
 
     bot.reply_to(message,
         f"⏳ YÊU CẦU RÚT TIỀN ĐÃ GỬI\n"
-        f"💳 STK ảo: {acc_ao}\n"
-        f"💰 Số tiền: {amount:,} VND\n"
-        f"🏛 Ngân hàng nhận: {acc[6]}\n"
-        f"💳 STK thật: {acc[7]}\n"
-        f"🆔 Mã yêu cầu: #{wid}\n\n"
-        f"Vui lòng chờ chủ bot duyệt."
+        f"💳 STK ảo: {acc_ao}\n💰 {amount:,} VND\n"
+        f"🏛 {acc[6]}: {acc[7]}\n🆔 #{wid}"
     )
 
     markup = types.InlineKeyboardMarkup()
@@ -394,13 +426,8 @@ def cmd_withdraw(message):
     )
     admin_text = (
         f"🔔 YÊU CẦU RÚT TIỀN #{wid}\n\n"
-        f"👤 User ID: {uid}\n"
-        f"💳 STK ảo: {acc_ao}\n"
-        f"👤 Chủ TK: {acc[2]}\n"
-        f"💰 Số tiền: {amount:,} VND\n"
-        f"🏛 Ngân hàng thật: {acc[6]}\n"
-        f"💳 STK thật: {acc[7]}\n"
-        f"🕐 Thời gian: {now()}"
+        f"👤 User ID: {uid}\n💳 STK ảo: {acc_ao}\n👤 Chủ TK: {acc[2]}\n"
+        f"💰 {amount:,} VND\n🏛 {acc[6]}: {acc[7]}\n🕐 {now()}"
     )
     try:
         bot.send_message(ADMIN_ID, admin_text, reply_markup=markup)
@@ -416,11 +443,8 @@ def handle_admin_action(call):
     wid = int(wid_str)
     c.execute("SELECT account_no, amount, real_bank, real_account, status FROM withdrawals WHERE id=?", (wid,))
     w = c.fetchone()
-    if not w:
-        bot.answer_callback_query(call.id, "Không tìm thấy.")
-        return
-    if w[4] != 'pending':
-        bot.answer_callback_query(call.id, f"Đã xử lý ({w[4]}).")
+    if not w or w[4] != 'pending':
+        bot.answer_callback_query(call.id, "Không tìm thấy hoặc đã xử lý.")
         return
     acc_ao, amount, real_bank, real_account = w[0], w[1], w[2], w[3]
     acc = get_account(acc_ao)
@@ -430,23 +454,19 @@ def handle_admin_action(call):
         c.execute("UPDATE withdrawals SET status='approved' WHERE id=?", (wid,))
         add_history(acc_ao, 'rut_duyet', amount, f'Đã duyệt về {real_account}')
         conn.commit()
-        bot.edit_message_text(
-            f"✅ ĐÃ DUYỆT #{wid}\n💰 {amount:,} VND -> {real_account} ({real_bank})",
-            call.message.chat.id, call.message.message_id
-        )
+        bot.edit_message_text(f"✅ ĐÃ DUYỆT #{wid}\n💰 {amount:,} -> {real_account} ({real_bank})",
+                              call.message.chat.id, call.message.message_id)
         if uid:
-            bot.send_message(uid, f"✅ YÊU CẦU #{wid} ĐÃ DUYỆT\n💰 {amount:,} VND -> {real_account} ({real_bank})")
+            bot.send_message(uid, f"✅ YÊU CẦU #{wid} ĐÃ DUYỆT\n💰 {amount:,} VND -> {real_account}")
     else:
         c.execute("UPDATE withdrawals SET status='rejected' WHERE id=?", (wid,))
         c.execute("UPDATE accounts SET balance=balance+? WHERE account_no=?", (amount, acc_ao))
         add_history(acc_ao, 'rut_tuchoi', amount, 'Bị từ chối, hoàn tiền ảo')
         conn.commit()
-        bot.edit_message_text(
-            f"❌ ĐÃ TỪ CHỐI #{wid}\n💰 {amount:,} VND hoàn lại số dư ảo.",
-            call.message.chat.id, call.message.message_id
-        )
+        bot.edit_message_text(f"❌ ĐÃ TỪ CHỐI #{wid}\n💰 {amount:,} hoàn lại số dư ảo.",
+                              call.message.chat.id, call.message.message_id)
         if uid:
-            bot.send_message(uid, f"❌ YÊU CẦU #{wid} BỊ TỪ CHỐI\n💰 {amount:,} VND đã hoàn lại số dư ảo.")
+            bot.send_message(uid, f"❌ YÊU CẦU #{wid} BỊ TỪ CHỐI\n💰 {amount:,} VND đã hoàn lại.")
     bot.answer_callback_query(call.id)
 
 @bot.message_handler(commands=['chuyentien'])
@@ -456,9 +476,9 @@ def cmd_transfer(message):
     if len(parts) < 4:
         bot.reply_to(message, "Cú pháp: /chuyentien <STK ảo nguồn> <STK ảo nhận> <số tiền>")
         return
-    from_acc, to_acc, amount_str = parts[1], parts[2], parts[3]
+    from_acc, to_acc = parts[1], parts[2]
     try:
-        amount = int(amount_str)
+        amount = int(parts[3])
         if amount <= 0: raise ValueError
     except ValueError:
         bot.reply_to(message, "Số tiền không hợp lệ.")
@@ -482,11 +502,7 @@ def cmd_transfer(message):
     add_history(from_acc, 'chuyen_di', amount, f'Đến {to_acc}')
     add_history(to_acc, 'chuyen_den', amount, f'Từ {from_acc}')
     conn.commit()
-    bot.reply_to(message,
-        f"✅ ĐÃ CHUYỂN {amount:,} VND\n"
-        f"Từ: {from_acc}\nĐến: {to_acc}\n"
-        f"💰 Số dư nguồn còn: {get_balance(from_acc):,} VND"
-    )
+    bot.reply_to(message, f"✅ ĐÃ CHUYỂN {amount:,} VND\nTừ: {from_acc}\nĐến: {to_acc}")
 
 @bot.message_handler(commands=['lsgd'])
 def cmd_history(message):
