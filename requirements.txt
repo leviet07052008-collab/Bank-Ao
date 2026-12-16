@@ -1,7 +1,1 @@
-opencv-python
-pytesseract
-requests
-flask
-selenium
-pyTelegramBotAPI
-pillow
+pyTelegramBotAPI==4.14.0
