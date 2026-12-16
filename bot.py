@@ -1,20 +1,38 @@
 import os
 import random
-import json
 import sqlite3
 from datetime import datetime
+from threading import Thread
+from flask import Flask
 import telebot
-from telebot import types
 
 # ============================================================
 # CẤU HÌNH
 # ============================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+PORT = int(os.getenv("PORT", 10000))
 DB_FILE = "virtual_bank.db"
 
 bot = telebot.TeleBot(BOT_TOKEN)
+app = Flask(__name__)
 
-# Kết nối SQLite
+# ============================================================
+# FLASK HEALTH CHECK (Để Render không báo lỗi cổng)
+# ============================================================
+@app.route('/')
+def index():
+    return "Bot is running"
+
+@app.route('/health')
+def health():
+    return "OK"
+
+def run_flask():
+    app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+
+# ============================================================
+# DATABASE (giữ nguyên logic cũ)
+# ============================================================
 conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 c = conn.cursor()
 c.execute('''CREATE TABLE IF NOT EXISTS users (
@@ -67,7 +85,7 @@ def add_history(uid, type_, amount, note):
     conn.commit()
 
 # ============================================================
-# HANDLERS
+# HANDLERS (giữ nguyên toàn bộ logic cũ của bạn)
 # ============================================================
 @bot.message_handler(commands=['start'])
 def cmd_start(message):
@@ -223,6 +241,12 @@ def cmd_history(message):
         text += f"🔹 {r[0].upper()}: {r[1]:,} VND\n   📝 {r[2]}\n   🕐 {r[3]}\n\n"
     bot.reply_to(message, text)
 
+# ============================================================
+# KHỞI CHẠY SONG SONG
+# ============================================================
 if __name__ == "__main__":
+    # Chạy Flask trong thread riêng để Render thấy cổng
+    Thread(target=run_flask, daemon=True).start()
+    print(f"Flask đang chạy trên cổng {PORT}")
     print("Bot đang chạy...")
     bot.polling(none_stop=True)
