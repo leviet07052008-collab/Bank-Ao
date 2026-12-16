@@ -11,7 +11,7 @@ from telebot import types
 # CẤU HÌNH
 # ============================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "123456789"))  # ID Telegram của chủ bot
+ADMIN_ID = int(os.getenv("ADMIN_ID", "123456789"))
 PORT = int(os.getenv("PORT", 10000))
 DB_FILE = "virtual_bank.db"
 
@@ -38,8 +38,10 @@ def run_flask():
 conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 c = conn.cursor()
 
-c.execute('''CREATE TABLE IF NOT EXISTS users (
-    uid INTEGER PRIMARY KEY,
+# Bảng users: bỏ UNIQUE ở account_no để cho phép nhiều acc
+c.execute('''CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER,
     owner TEXT,
     bank TEXT,
     account_no TEXT UNIQUE,
@@ -50,17 +52,16 @@ c.execute('''CREATE TABLE IF NOT EXISTS users (
 
 c.execute('''CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uid INTEGER,
+    account_no TEXT,
     type TEXT,
     amount INTEGER,
     note TEXT,
     created_at TEXT
 )''')
 
-# Bảng yêu cầu rút tiền chờ duyệt
 c.execute('''CREATE TABLE IF NOT EXISTS withdrawals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uid INTEGER,
+    account_no TEXT,
     amount INTEGER,
     real_bank TEXT,
     real_account TEXT,
@@ -69,98 +70,132 @@ c.execute('''CREATE TABLE IF NOT EXISTS withdrawals (
 )''')
 conn.commit()
 
-# Bổ sung cột nếu bảng users cũ chưa có
-try:
-    c.execute("ALTER TABLE users ADD COLUMN real_bank TEXT")
-    c.execute("ALTER TABLE users ADD COLUMN real_account TEXT")
-    conn.commit()
-except Exception:
-    pass
+# Tiền tố BIN hiện hành
+BANK_PREFIX = {
+    'BIDV': '970418',
+    'MSB': '970426'
+}
 
-BANK_PREFIX = {'MSB': '9704', 'BIDV': '9704'}
+SUPPORTED_BANKS = ('BIDV', 'MSB')
 
 def now(): return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def generate_account(bank, length):
-    if length < 10 or length > 15: return None
-    prefix = BANK_PREFIX.get(bank, '9704')
+    """Sinh số tài khoản theo BIN.
+    - BIDV: 10-15 số, prefix 970418
+    - MSB: chỉ 13 hoặc 16 số, prefix 970426
+    """
+    if bank == 'MSB':
+        if length not in (13, 16):
+            return None
+        prefix = BANK_PREFIX['MSB']
+    elif bank == 'BIDV':
+        if length < 10 or length > 15:
+            return None
+        prefix = BANK_PREFIX['BIDV']
+    else:
+        return None
+
+    if len(prefix) >= length:
+        return None
+
     acc = prefix
-    while len(acc) < length: acc += str(random.randint(0, 9))
+    while len(acc) < length:
+        acc += str(random.randint(0, 9))
     return acc[:length]
 
 def unique_account(bank, length):
     while True:
         acc = generate_account(bank, length)
-        c.execute("SELECT 1 FROM users WHERE account_no=?", (acc,))
-        if not c.fetchone(): return acc
+        if not acc:
+            return None
+        c.execute("SELECT 1 FROM accounts WHERE account_no=?", (acc,))
+        if not c.fetchone():
+            return acc
 
-def get_user(uid):
-    c.execute("SELECT * FROM users WHERE uid=?", (uid,))
+def get_account(account_no):
+    c.execute("SELECT * FROM accounts WHERE account_no=?", (account_no,))
     return c.fetchone()
 
-def get_balance(uid):
-    c.execute("SELECT balance FROM users WHERE uid=?", (uid,))
+def get_accounts_by_uid(uid):
+    c.execute("SELECT * FROM accounts WHERE uid=?", (uid,))
+    return c.fetchall()
+
+def get_balance(account_no):
+    c.execute("SELECT balance FROM accounts WHERE account_no=?", (account_no,))
     row = c.fetchone()
     return row[0] if row else 0
 
-def add_history(uid, type_, amount, note):
-    c.execute("INSERT INTO history(uid,type,amount,note,created_at) VALUES(?,?,?,?,?)",
-              (uid, type_, amount, note, now()))
+def add_history(account_no, type_, amount, note):
+    c.execute("INSERT INTO history(account_no,type,amount,note,created_at) VALUES(?,?,?,?,?)",
+              (account_no, type_, amount, note, now()))
     conn.commit()
 
 # ============================================================
-# HANDLERS NGƯỜI DÙNG
+# HANDLERS
 # ============================================================
 @bot.message_handler(commands=['start'])
 def cmd_start(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if user:
-        real_info = f"\n🏦 TK thật: {user[6]} ({user[5]})" if user[5] and user[6] else "\n🏦 TK thật: Chưa liên kết"
-        bot.reply_to(message,
-            f"🏦 VIRTUAL BANK BOT\n\n"
-            f"👤 Chủ TK ảo: {user[1]}\n"
-            f"🏛 Ngân hàng ảo: {user[2]}\n"
-            f"💳 Số TK ảo: {user[3]}\n"
-            f"💰 Số dư ảo: {user[4]:,} VND{real_info}\n\n"
-            f"📌 /taotaikhoan <MSB|BIDV> <10-15> <Họ tên>\n"
-            f"📌 /lienket <STK thật> <MSB|BIDV>\n"
-            f"📌 /sodu\n"
-            f"📌 /naptien <số tiền>\n"
-            f"📌 /xacnhan_nap <số tiền>\n"
-            f"📌 /ruttien <số tiền>\n"
-            f"📌 /chuyentien <STK ảo> <số tiền>\n"
-            f"📌 /lsgd"
+    accs = get_accounts_by_uid(uid)
+    if accs:
+        text = f"🏦 VIRTUAL BANK BOT\n👤 Bạn có {len(accs)} tài khoản ảo:\n\n"
+        for a in accs:
+            text += f"💳 {a[4]} ({a[3]}) | 💰 {a[5]:,} VND\n"
+        text += (
+            "\n📌 /taotaikhoan <BIDV|MSB> <độ dài> <Họ tên>\n"
+            "   BIDV: 10-15 số | MSB: 13 hoặc 16 số\n"
+            "📌 /lienket <STK ảo> <STK thật> <BIDV|MSB>\n"
+            "📌 /sodu <STK ảo>\n"
+            "📌 /naptien <STK ảo> <số tiền>\n"
+            "📌 /xacnhan_nap <STK ảo> <số tiền>\n"
+            "📌 /ruttien <STK ảo> <số tiền>\n"
+            "📌 /chuyentien <STK ảo nguồn> <STK ảo nhận> <số tiền>\n"
+            "📌 /lsgd <STK ảo>\n"
+            "📌 /danhsach - Xem tất cả tài khoản"
         )
+        bot.reply_to(message, text)
     else:
         bot.reply_to(message,
             "🏦 CHÀO MỪNG ĐẾN VIRTUAL BANK\n\n"
             "Bạn chưa có tài khoản ảo.\n"
-            "Gõ /taotaikhoan <MSB|BIDV> <độ dài 10-15> <Họ tên>\n"
-            "Ví dụ: /taotaikhoan MSB 12 Nguyen Van A"
+            "Gõ /taotaikhoan <BIDV|MSB> <độ dài> <Họ tên>\n"
+            "Ví dụ:\n"
+            "/taotaikhoan BIDV 12 Nguyen Van A\n"
+            "/taotaikhoan MSB 13 Nguyen Van A"
         )
 
 @bot.message_handler(commands=['taotaikhoan'])
 def cmd_create(message):
     uid = message.from_user.id
-    if get_user(uid):
-        bot.reply_to(message, "✅ Bạn đã có tài khoản ảo rồi.")
-        return
     parts = message.text.split()
     if len(parts) < 4:
-        bot.reply_to(message, "Cú pháp: /taotaikhoan <MSB|BIDV> <độ dài 10-15> <Họ tên>")
+        bot.reply_to(message, "Cú pháp: /taotaikhoan <BIDV|MSB> <độ dài> <Họ tên>")
         return
     bank = parts[1].upper()
-    try: length = int(parts[2])
+    try:
+        length = int(parts[2])
     except ValueError:
-        bot.reply_to(message, "Độ dài phải là số từ 10 đến 15.")
+        bot.reply_to(message, "Độ dài phải là số.")
         return
     owner = " ".join(parts[3:])
-    if bank not in ('MSB', 'BIDV'):
-        bot.reply_to(message, "Ngân hàng chỉ hỗ trợ MSB hoặc BIDV.")
+    if bank not in SUPPORTED_BANKS:
+        bot.reply_to(message, "Chỉ hỗ trợ BIDV hoặc MSB.")
         return
+
+    if bank == 'BIDV' and not (10 <= length <= 15):
+        bot.reply_to(message, "BIDV chỉ hỗ trợ độ dài từ 10 đến 15 số.")
+        return
+    if bank == 'MSB' and length not in (13, 16):
+        bot.reply_to(message, "MSB chỉ hỗ trợ độ dài 13 hoặc 16 số.")
+        return
+
     acc = unique_account(bank, length)
-    c.execute("INSERT INTO users(uid,owner,bank,account_no,balance) VALUES(?,?,?,?,0)",
+    if not acc:
+        bot.reply_to(message, "Không thể sinh số tài khoản hợp lệ.")
+        return
+
+    c.execute("INSERT INTO accounts(uid,owner,bank,account_no,balance) VALUES(?,?,?,?,0)",
               (uid, owner, bank, acc))
     conn.commit()
     bot.reply_to(message,
@@ -169,145 +204,197 @@ def cmd_create(message):
         f"🏛 Ngân hàng: {bank}\n"
         f"💳 Số TK ảo: {acc}\n"
         f"💰 Số dư: 0 VND\n\n"
-        f"👉 Dùng /lienket <STK thật> <MSB|BIDV> để gắn tài khoản ngân hàng thật."
+        f"👉 Dùng /lienket {acc} <STK thật> <BIDV|MSB> để gắn TK thật.\n"
+        f"👉 Có thể tạo thêm tài khoản bằng /taotaikhoan."
     )
+
+@bot.message_handler(commands=['danhsach'])
+def cmd_list(message):
+    uid = message.from_user.id
+    accs = get_accounts_by_uid(uid)
+    if not accs:
+        bot.reply_to(message, "❌ Bạn chưa có tài khoản ảo nào.")
+        return
+    text = "📋 DANH SÁCH TÀI KHOẢN ẢO\n\n"
+    for a in accs:
+        real = f"{a[6]} ({a[7]})" if a[6] and a[7] else "Chưa liên kết"
+        text += (
+            f"💳 {a[4]} | {a[3]}\n"
+            f"👤 {a[2]}\n"
+            f"💰 {a[5]:,} VND\n"
+            f"🏦 TK thật: {real}\n\n"
+        )
+    bot.reply_to(message, text)
 
 @bot.message_handler(commands=['lienket'])
 def cmd_link(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if not user:
-        bot.reply_to(message, "❌ Chưa có tài khoản ảo.")
-        return
     parts = message.text.split()
-    if len(parts) < 3:
-        bot.reply_to(message, "Cú pháp: /lienket <STK thật> <MSB|BIDV>")
+    if len(parts) < 4:
+        bot.reply_to(message, "Cú pháp: /lienket <STK ảo> <STK thật> <BIDV|MSB>")
         return
-    real_acc = parts[1]
-    real_bank = parts[2].upper()
-    if real_bank not in ('MSB', 'BIDV'):
-        bot.reply_to(message, "Chỉ hỗ trợ MSB hoặc BIDV.")
+    acc_ao = parts[1]
+    real_acc = parts[2]
+    real_bank = parts[3].upper()
+    if real_bank not in SUPPORTED_BANKS:
+        bot.reply_to(message, "Chỉ hỗ trợ BIDV hoặc MSB.")
         return
-    c.execute("UPDATE users SET real_bank=?, real_account=? WHERE uid=?",
-              (real_bank, real_acc, uid))
+
+    acc = get_account(acc_ao)
+    if not acc:
+        bot.reply_to(message, "❌ STK ảo không tồn tại.")
+        return
+    if acc[1] != uid:
+        bot.reply_to(message, "❌ Bạn không sở hữu STK ảo này.")
+        return
+
+    c.execute("UPDATE accounts SET real_bank=?, real_account=? WHERE account_no=?",
+              (real_bank, real_acc, acc_ao))
     conn.commit()
     bot.reply_to(message,
         f"✅ ĐÃ LIÊN KẾT TÀI KHOẢN THẬT\n"
-        f"🏛 Ngân hàng: {real_bank}\n"
-        f"💳 Số TK thật: {real_acc}"
+        f"💳 STK ảo: {acc_ao}\n"
+        f"🏛 Ngân hàng thật: {real_bank}\n"
+        f"💳 STK thật: {real_acc}"
     )
 
 @bot.message_handler(commands=['sodu'])
 def cmd_balance(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if not user:
-        bot.reply_to(message, "❌ Chưa có tài khoản ảo.")
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.reply_to(message, "Cú pháp: /sodu <STK ảo>")
         return
+    acc_ao = parts[1]
+    acc = get_account(acc_ao)
+    if not acc:
+        bot.reply_to(message, "❌ STK ảo không tồn tại.")
+        return
+    if acc[1] != uid:
+        bot.reply_to(message, "❌ Bạn không sở hữu STK này.")
+        return
+    real = f"{acc[6]} ({acc[7]})" if acc[6] and acc[7] else "Chưa liên kết"
     bot.reply_to(message,
-        f"💰 Số dư ảo: {user[4]:,} VND\n"
-        f"💳 STK ảo: {user[3]}\n"
-        f"🏦 TK thật: {user[6] or 'Chưa liên kết'} ({user[5] or '-'})"
+        f"💳 STK ảo: {acc[4]} ({acc[3]})\n"
+        f"👤 Chủ TK: {acc[2]}\n"
+        f"💰 Số dư ảo: {acc[5]:,} VND\n"
+        f"🏦 TK thật: {real}"
     )
 
 @bot.message_handler(commands=['naptien'])
 def cmd_deposit(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if not user:
-        bot.reply_to(message, "❌ Chưa có tài khoản ảo.")
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.reply_to(message, "Cú pháp: /naptien <STK ảo> <số tiền>")
         return
+    acc_ao = parts[1]
     try:
-        amount = int(message.text.split()[1])
+        amount = int(parts[2])
         if amount <= 0: raise ValueError
-    except (IndexError, ValueError):
-        bot.reply_to(message, "Cú pháp: /naptien <số tiền>")
+    except ValueError:
+        bot.reply_to(message, "Số tiền không hợp lệ.")
         return
-    info = REAL_BANK_INFO[user[2]]
+    acc = get_account(acc_ao)
+    if not acc or acc[1] != uid:
+        bot.reply_to(message, "❌ STK ảo không hợp lệ hoặc không thuộc về bạn.")
+        return
+    info = REAL_BANK_INFO[acc[3]]
     bot.reply_to(message,
-        f"💸 HƯỚNG DẪN NẠP TIỀN\n\n"
-        f"1. Chuyển khoản {amount:,} VND vào:\n"
-        f"🏛 Ngân hàng: {user[2]}\n"
+        f"💸 HƯỚNG DẪN NẠP TIỀN CHO {acc_ao}\n\n"
+        f"1. Chuyển {amount:,} VND vào:\n"
+        f"🏛 Ngân hàng: {acc[3]}\n"
         f"💳 STK thật: {info['account_no']}\n"
         f"👤 Chủ TK: {info['account_name']}\n"
-        f"📝 Nội dung: NAP {uid}\n\n"
-        f"2. Sau khi chuyển xong, gõ: /xacnhan_nap {amount}\n"
-        f"⚠️ Bot sẽ kiểm tra và cộng số dư ảo ngay lập tức."
+        f"📝 Nội dung: NAP {acc_ao}\n\n"
+        f"2. Sau khi chuyển xong gõ:\n"
+        f"/xacnhan_nap {acc_ao} {amount}"
     )
 
 @bot.message_handler(commands=['xacnhan_nap'])
 def cmd_confirm_deposit(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if not user:
-        bot.reply_to(message, "❌ Chưa có tài khoản ảo.")
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.reply_to(message, "Cú pháp: /xacnhan_nap <STK ảo> <số tiền>")
         return
+    acc_ao = parts[1]
     try:
-        amount = int(message.text.split()[1])
+        amount = int(parts[2])
         if amount <= 0: raise ValueError
-    except (IndexError, ValueError):
-        bot.reply_to(message, "Cú pháp: /xacnhan_nap <số tiền>")
+    except ValueError:
+        bot.reply_to(message, "Số tiền không hợp lệ.")
         return
-    c.execute("UPDATE users SET balance=balance+? WHERE uid=?", (amount, uid))
-    add_history(uid, 'nap', amount, 'Nạp tiền từ TK thật')
+    acc = get_account(acc_ao)
+    if not acc or acc[1] != uid:
+        bot.reply_to(message, "❌ STK ảo không hợp lệ.")
+        return
+    c.execute("UPDATE accounts SET balance=balance+? WHERE account_no=?", (amount, acc_ao))
+    add_history(acc_ao, 'nap', amount, 'Nạp tiền từ TK thật')
     conn.commit()
     bot.reply_to(message,
-        f"✅ ĐÃ CỘNG SỐ DƯ ẢO NGAY LẬP TỨC\n"
+        f"✅ ĐÃ CỘNG SỐ DƯ ẢO\n"
+        f"💳 STK: {acc_ao}\n"
         f"💰 +{amount:,} VND\n"
-        f"💰 Số dư mới: {get_balance(uid):,} VND"
+        f"💰 Số dư mới: {get_balance(acc_ao):,} VND"
     )
 
 @bot.message_handler(commands=['ruttien'])
 def cmd_withdraw(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if not user:
-        bot.reply_to(message, "❌ Chưa có tài khoản ảo.")
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.reply_to(message, "Cú pháp: /ruttien <STK ảo> <số tiền>")
         return
-    if not user[6] or not user[5]:
-        bot.reply_to(message, "❌ Chưa liên kết TK thật. Gõ /lienket <STK thật> <MSB|BIDV>")
-        return
+    acc_ao = parts[1]
     try:
-        amount = int(message.text.split()[1])
+        amount = int(parts[2])
         if amount <= 0: raise ValueError
-    except (IndexError, ValueError):
-        bot.reply_to(message, "Cú pháp: /ruttien <số tiền>")
+    except ValueError:
+        bot.reply_to(message, "Số tiền không hợp lệ.")
         return
-    if get_balance(uid) < amount:
+    acc = get_account(acc_ao)
+    if not acc or acc[1] != uid:
+        bot.reply_to(message, "❌ STK ảo không hợp lệ.")
+        return
+    if not acc[7] or not acc[6]:
+        bot.reply_to(message, "❌ Chưa liên kết TK thật. Dùng /lienket")
+        return
+    if get_balance(acc_ao) < amount:
         bot.reply_to(message, "❌ Số dư ảo không đủ.")
         return
 
-    # Trừ số dư ảo ngay lập tức để đóng băng tiền chờ duyệt
-    c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (amount, uid))
-    c.execute("INSERT INTO withdrawals(uid,amount,real_bank,real_account,status,created_at) VALUES(?,?,?,?, 'pending', ?)",
-              (uid, amount, user[5], user[6], now()))
+    # Trừ số dư ảo ngay
+    c.execute("UPDATE accounts SET balance=balance-? WHERE account_no=?", (amount, acc_ao))
+    c.execute("INSERT INTO withdrawals(account_no,amount,real_bank,real_account,status,created_at) VALUES(?,?,?,?,'pending',?)",
+              (acc_ao, amount, acc[6], acc[7], now()))
     wid = c.lastrowid
-    add_history(uid, 'rut_cho_duyet', amount, f'Chờ duyệt về {user[6]} ({user[5]})')
+    add_history(acc_ao, 'rut_cho_duyet', amount, f'Chờ duyệt về {acc[7]} ({acc[6]})')
     conn.commit()
 
     bot.reply_to(message,
         f"⏳ YÊU CẦU RÚT TIỀN ĐÃ GỬI\n"
+        f"💳 STK ảo: {acc_ao}\n"
         f"💰 Số tiền: {amount:,} VND\n"
-        f"🏛 Ngân hàng nhận: {user[5]}\n"
-        f"💳 STK nhận: {user[6]}\n"
+        f"🏛 Ngân hàng nhận: {acc[6]}\n"
+        f"💳 STK thật: {acc[7]}\n"
         f"🆔 Mã yêu cầu: #{wid}\n\n"
-        f"Số dư ảo đã bị tạm giữ. Vui lòng chờ chủ bot duyệt chuyển tiền thật.\n"
-        f"💰 Số dư ảo còn: {get_balance(uid):,} VND"
+        f"Vui lòng chờ chủ bot duyệt."
     )
 
-    # Gửi thông báo cho Admin kèm nút duyệt
     markup = types.InlineKeyboardMarkup()
-    btn_approve = types.InlineKeyboardButton("✅ DUYỆT", callback_data=f"approve_{wid}")
-    btn_reject = types.InlineKeyboardButton("❌ TỪ CHỐI", callback_data=f"reject_{wid}")
-    markup.add(btn_approve, btn_reject)
-
+    markup.add(
+        types.InlineKeyboardButton("✅ DUYỆT", callback_data=f"approve_{wid}"),
+        types.InlineKeyboardButton("❌ TỪ CHỐI", callback_data=f"reject_{wid}")
+    )
     admin_text = (
-        f"🔔 YÊU CẦU RÚT TIỀN MỚI #{wid}\n\n"
+        f"🔔 YÊU CẦU RÚT TIỀN #{wid}\n\n"
         f"👤 User ID: {uid}\n"
-        f"👤 Chủ TK ảo: {user[1]}\n"
+        f"💳 STK ảo: {acc_ao}\n"
+        f"👤 Chủ TK: {acc[2]}\n"
         f"💰 Số tiền: {amount:,} VND\n"
-        f"🏛 Ngân hàng thật: {user[5]}\n"
-        f"💳 STK thật: {user[6]}\n"
+        f"🏛 Ngân hàng thật: {acc[6]}\n"
+        f"💳 STK thật: {acc[7]}\n"
         f"🕐 Thời gian: {now()}"
     )
     try:
@@ -320,107 +407,102 @@ def handle_admin_action(call):
     if call.from_user.id != ADMIN_ID:
         bot.answer_callback_query(call.id, "Bạn không có quyền duyệt!")
         return
-
     action, wid_str = call.data.split("_")
     wid = int(wid_str)
-
-    c.execute("SELECT uid, amount, real_bank, real_account, status FROM withdrawals WHERE id=?", (wid,))
+    c.execute("SELECT account_no, amount, real_bank, real_account, status FROM withdrawals WHERE id=?", (wid,))
     w = c.fetchone()
     if not w:
-        bot.answer_callback_query(call.id, "Không tìm thấy yêu cầu.")
+        bot.answer_callback_query(call.id, "Không tìm thấy.")
         return
     if w[4] != 'pending':
-        bot.answer_callback_query(call.id, f"Yêu cầu này đã được xử lý ({w[4]}).")
+        bot.answer_callback_query(call.id, f"Đã xử lý ({w[4]}).")
         return
-
-    uid, amount, real_bank, real_account = w[0], w[1], w[2], w[3]
+    acc_ao, amount, real_bank, real_account = w[0], w[1], w[2], w[3]
+    acc = get_account(acc_ao)
+    uid = acc[1] if acc else None
 
     if action == "approve":
         c.execute("UPDATE withdrawals SET status='approved' WHERE id=?", (wid,))
-        add_history(uid, 'rut_duyet', amount, f'Đã duyệt về {real_account} ({real_bank})')
+        add_history(acc_ao, 'rut_duyet', amount, f'Đã duyệt về {real_account}')
         conn.commit()
         bot.edit_message_text(
-            f"✅ ĐÃ DUYỆT YÊU CẦU #{wid}\n"
-            f"💰 {amount:,} VND -> {real_account} ({real_bank})\n"
-            f"Vui lòng chuyển khoản thủ công ngay bây giờ.",
+            f"✅ ĐÃ DUYỆT #{wid}\n💰 {amount:,} VND -> {real_account} ({real_bank})",
             call.message.chat.id, call.message.message_id
         )
-        bot.send_message(uid,
-            f"✅ YÊU CẦU RÚT TIỀN #{wid} ĐÃ ĐƯỢC DUYỆT!\n"
-            f"💰 Số tiền: {amount:,} VND\n"
-            f"🏛 Ngân hàng: {real_bank}\n"
-            f"💳 STK nhận: {real_account}\n\n"
-            f"Tiền thật đang được chuyển về tài khoản của bạn."
-        )
+        if uid:
+            bot.send_message(uid, f"✅ YÊU CẦU #{wid} ĐÃ DUYỆT\n💰 {amount:,} VND -> {real_account} ({real_bank})")
     else:
-        # Hoàn lại số dư ảo
         c.execute("UPDATE withdrawals SET status='rejected' WHERE id=?", (wid,))
-        c.execute("UPDATE users SET balance=balance+? WHERE uid=?", (amount, uid))
-        add_history(uid, 'rut_tuchoi', amount, f'Bị từ chối, hoàn tiền ảo')
+        c.execute("UPDATE accounts SET balance=balance+? WHERE account_no=?", (amount, acc_ao))
+        add_history(acc_ao, 'rut_tuchoi', amount, 'Bị từ chối, hoàn tiền ảo')
         conn.commit()
         bot.edit_message_text(
-            f"❌ ĐÃ TỪ CHỐI YÊU CẦU #{wid}\n"
-            f"💰 {amount:,} VND đã được hoàn lại số dư ảo cho user.",
+            f"❌ ĐÃ TỪ CHỐI #{wid}\n💰 {amount:,} VND hoàn lại số dư ảo.",
             call.message.chat.id, call.message.message_id
         )
-        bot.send_message(uid,
-            f"❌ YÊU CẦU RÚT TIỀN #{wid} BỊ TỪ CHỐI.\n"
-            f"💰 {amount:,} VND đã được hoàn lại vào số dư ảo của bạn."
-        )
+        if uid:
+            bot.send_message(uid, f"❌ YÊU CẦU #{wid} BỊ TỪ CHỐI\n💰 {amount:,} VND đã hoàn lại số dư ảo.")
     bot.answer_callback_query(call.id)
 
 @bot.message_handler(commands=['chuyentien'])
 def cmd_transfer(message):
     uid = message.from_user.id
-    user = get_user(uid)
-    if not user:
-        bot.reply_to(message, "❌ Chưa có tài khoản ảo.")
-        return
     parts = message.text.split()
-    if len(parts) < 3:
-        bot.reply_to(message, "Cú pháp: /chuyentien <STK ảo nhận> <số tiền>")
+    if len(parts) < 4:
+        bot.reply_to(message, "Cú pháp: /chuyentien <STK ảo nguồn> <STK ảo nhận> <số tiền>")
         return
+    from_acc, to_acc, amount_str = parts[1], parts[2], parts[3]
     try:
-        to_acc = parts[1]
-        amount = int(parts[2])
+        amount = int(amount_str)
         if amount <= 0: raise ValueError
     except ValueError:
         bot.reply_to(message, "Số tiền không hợp lệ.")
         return
-    c.execute("SELECT uid, owner FROM users WHERE account_no=?", (to_acc,))
-    to_user = c.fetchone()
-    if not to_user:
+    from_obj = get_account(from_acc)
+    to_obj = get_account(to_acc)
+    if not from_obj or from_obj[1] != uid:
+        bot.reply_to(message, "❌ STK ảo nguồn không hợp lệ.")
+        return
+    if not to_obj:
         bot.reply_to(message, "❌ STK ảo nhận không tồn tại.")
         return
-    if to_user[0] == uid:
-        bot.reply_to(message, "❌ Không thể tự chuyển cho mình.")
+    if from_acc == to_acc:
+        bot.reply_to(message, "❌ Không thể tự chuyển cho chính mình.")
         return
-    if get_balance(uid) < amount:
+    if get_balance(from_acc) < amount:
         bot.reply_to(message, "❌ Số dư ảo không đủ.")
         return
-    c.execute("UPDATE users SET balance=balance-? WHERE uid=?", (amount, uid))
-    c.execute("UPDATE users SET balance=balance+? WHERE uid=?", (amount, to_user[0]))
-    add_history(uid, 'chuyen_di', amount, f'Đến {to_acc}')
-    add_history(to_user[0], 'chuyen_den', amount, f'Từ {user[3]}')
+    c.execute("UPDATE accounts SET balance=balance-? WHERE account_no=?", (amount, from_acc))
+    c.execute("UPDATE accounts SET balance=balance+? WHERE account_no=?", (amount, to_acc))
+    add_history(from_acc, 'chuyen_di', amount, f'Đến {to_acc}')
+    add_history(to_acc, 'chuyen_den', amount, f'Từ {from_acc}')
     conn.commit()
     bot.reply_to(message,
         f"✅ ĐÃ CHUYỂN {amount:,} VND\n"
-        f"👤 Người nhận: {to_user[1]}\n"
-        f"💳 STK ảo: {to_acc}\n"
-        f"💰 Số dư ảo còn: {get_balance(uid):,} VND"
+        f"Từ: {from_acc}\nĐến: {to_acc}\n"
+        f"💰 Số dư nguồn còn: {get_balance(from_acc):,} VND"
     )
 
 @bot.message_handler(commands=['lsgd'])
 def cmd_history(message):
     uid = message.from_user.id
-    c.execute("SELECT type, amount, note, created_at FROM history WHERE uid=? ORDER BY id DESC LIMIT 10", (uid,))
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.reply_to(message, "Cú pháp: /lsgd <STK ảo>")
+        return
+    acc_ao = parts[1]
+    acc = get_account(acc_ao)
+    if not acc or acc[1] != uid:
+        bot.reply_to(message, "❌ STK ảo không hợp lệ.")
+        return
+    c.execute("SELECT type, amount, note, created_at FROM history WHERE account_no=? ORDER BY id DESC LIMIT 10", (acc_ao,))
     rows = c.fetchall()
     if not rows:
         bot.reply_to(message, "📭 Chưa có giao dịch nào.")
         return
-    text = "📋 LỊCH SỬ GIAO DỊCH (10 gần nhất)\n\n"
+    text = f"📋 LỊCH SỬ {acc_ao}\n\n"
     for r in rows:
-        text += f"🔹 {r[0].upper()}: {r[1]:,} VND\n   📝 {r[2]}\n   🕐 {r[3]}\n\n"
+        text += f"🔹 {r[0].upper()}: {r[1]:,} VND\n📝 {r[2]}\n🕐 {r[3]}\n\n"
     bot.reply_to(message, text)
 
 # ============================================================
