@@ -22,7 +22,7 @@ DB_FILE = "virtual_bank.db"
 
 # Thông tin tài khoản thật của Admin (dùng để hiển thị hướng dẫn nạp)
 REAL_BANK_INFO = {
-    "MSB": {"account_no": "0364854825", "account_name": "NGUYEN VAN A"},
+    "MSB": {"account_no": "3107052008", "account_name": "LE QUOC VIET"},
     "BIDV": {"account_no": "1234567890", "account_name": "NGUYEN VAN A"}
 }
 
