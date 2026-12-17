@@ -133,9 +133,9 @@ def add_history(account_no, type_, amount, note):
     conn.commit()
 
 # ============================================================
-# TẠO PAYMENT REQUEST QUA APIPAY
+# TẠO PAYMENT REQUEST (THỬ TRUYỀN vaNumber TÙY CHỈNH)
 # ============================================================
-def create_payment_request(bank_public_id, amount, content):
+def create_payment_request(bank_public_id, amount, content, custom_va=None):
     if not APIPAY_ACCESS_KEY or not APIPAY_SECRET_KEY:
         print("LỖI: Thiếu APIPAY_ACCESS_KEY hoặc APIPAY_SECRET_KEY")
         return None
@@ -150,14 +150,24 @@ def create_payment_request(bank_public_id, amount, content):
         "amount": str(amount),
         "content": content
     }
+    # Thử truyền số VA tùy chỉnh nếu có
+    if custom_va:
+        payload["vaNumber"] = custom_va
+        payload["orderCode"] = custom_va
+
     url = f"{APIPAY_BASE_URL}/client/payment-requests"
     print(f"Gọi ApiPay: {url} | payload={payload}")
     try:
         r = requests.post(url, json=payload, headers=headers, timeout=15)
         print(f"ApiPay response: {r.status_code} {r.text}")
         if r.status_code in (200, 201):
-            data = r.json()
-            return data.get("data", {})
+            data = r.json().get("data", {})
+            return {
+                "vaNumber": data.get("accountNumber") or data.get("vaNumber") or custom_va,
+                "payUrl": data.get("payUrl"),
+                "qrUrl": data.get("qrUrl"),
+                "raw": data
+            }
     except Exception as e:
         print("Lỗi tạo payment request:", e)
     return None
@@ -248,7 +258,7 @@ def cmd_start(message):
             text += f"💳 {a[4]} ({a[3]}) | 💰 {a[5]:,} VND\n🏦 VA: {va} [{status}]\n"
         text += (
             "\n📌 /taotaikhoan <BIDV|MSB> <độ dài> <Họ tên>\n"
-            "📌 /taova <STK_ảo> - Tạo lại VA nếu chưa có\n"
+            "📌 /taova <STK_ảo>\n"
             "📌 /sodu <STK_ảo>\n"
             "📌 /lienket <STK ảo> <STK thật> <BIDV|MSB>\n"
             "📌 /ruttien <STK_ảo> <số tiền>\n"
@@ -297,14 +307,15 @@ def cmd_create(message):
               (uid, owner, bank, acc))
     conn.commit()
 
-    # Gọi ApiPay tạo payment request (ApiPay sẽ sinh VA)
+    # Gọi ApiPay tạo payment request với VA tùy chỉnh = acc
     pr = create_payment_request(
         bank_public_id=APIPAY_BANK_PUBLIC_ID,
         amount=10000,
-        content=acc
+        content=acc,
+        custom_va=acc
     )
     if pr:
-        va_number = pr.get("accountNumber") or pr.get("vaNumber")
+        va_number = pr.get("vaNumber")
         pay_url = pr.get("payUrl")
         qr_url = pr.get("qrUrl")
         c.execute("UPDATE accounts SET va_number=?, va_status='active' WHERE account_no=?", (va_number, acc))
@@ -326,8 +337,7 @@ def cmd_create(message):
             f"🏛 Ngân hàng: {bank}\n"
             f"💳 Số TK ảo: {acc}\n"
             f"💰 Số dư: 0 VND\n\n"
-            f"👉 Dùng /taova {acc} để thử tạo lại.\n"
-            f"👉 Tài khoản ảo vẫn dùng được cho chuyển khoản nội bộ (/chuyentien)."
+            f"👉 Dùng /taova {acc} để thử tạo lại."
         )
 
 @bot.message_handler(commands=['taova'])
@@ -349,10 +359,11 @@ def cmd_create_va(message):
     pr = create_payment_request(
         bank_public_id=APIPAY_BANK_PUBLIC_ID,
         amount=10000,
-        content=acc_ao
+        content=acc_ao,
+        custom_va=acc_ao
     )
     if pr:
-        va_number = pr.get("accountNumber") or pr.get("vaNumber")
+        va_number = pr.get("vaNumber")
         pay_url = pr.get("payUrl")
         qr_url = pr.get("qrUrl")
         c.execute("UPDATE accounts SET va_number=?, va_status='active' WHERE account_no=?", (va_number, acc_ao))
@@ -421,7 +432,7 @@ def cmd_balance(message):
         bot.reply_to(message, "❌ STK ảo không hợp lệ.")
         return
     va = acc[8] if len(acc) > 8 and acc[8] else "Chưa có VA"
-    status = acc[9] if len(acc) > 9 and a[9] else "pending"
+    status = acc[9] if len(acc) > 9 and acc[9] else "pending"
     bot.reply_to(message,
         f"💳 STK ảo: {acc[4]} ({acc[3]})\n"
         f"👤 Chủ TK: {acc[2]}\n"
