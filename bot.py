@@ -17,8 +17,6 @@ from telebot import types
 # CẤU HÌNH
 # ============================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "@bocbm9"))
-
 APIPAY_ACCESS_KEY = os.getenv("APIPAY_ACCESS_KEY", "")
 APIPAY_SECRET_KEY = os.getenv("APIPAY_SECRET_KEY", "")
 APIPAY_BANK_PUBLIC_ID = os.getenv("APIPAY_BANK_PUBLIC_ID", "cmxr06q3x1kl801nqrxf3b57f")
